@@ -1,4 +1,5 @@
-import { resolveDbPath } from "./config.js";
+import { databaseUrl, loadEnv } from "./config.js";
+import { PgDb } from "./db.js";
 import { handleHook } from "./hook.js";
 import { Store } from "./store.js";
 
@@ -17,13 +18,14 @@ export async function runHook(): Promise<void> {
   try {
     const raw = await readStdin();
     if (!raw.trim()) return;
-    store = new Store(resolveDbPath());
-    const result = handleHook(store, JSON.parse(raw));
+    loadEnv();
+    store = await Store.create(new PgDb(databaseUrl()));
+    const result = await handleHook(store, JSON.parse(raw));
     if (result.stdout) process.stdout.write(result.stdout + "\n");
   } catch (err) {
     console.error(`plenum hook: ${err instanceof Error ? err.message : err}`);
   } finally {
-    store?.close();
+    await store?.close();
   }
 }
 

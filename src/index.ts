@@ -18,25 +18,30 @@ if (cmd === "hook") {
 }
 
 async function serve(): Promise<void> {
-  const [{ StdioServerTransport }, { createServer }, { Store }, { resolveDbPath }] =
-    await Promise.all([
-      import("@modelcontextprotocol/sdk/server/stdio.js"),
-      import("./server.js"),
-      import("./store.js"),
-      import("./config.js"),
-    ]);
+  const [
+    { StdioServerTransport },
+    { createServer },
+    { Store },
+    { PgDb },
+    { databaseUrl, loadEnv },
+  ] = await Promise.all([
+    import("@modelcontextprotocol/sdk/server/stdio.js"),
+    import("./server.js"),
+    import("./store.js"),
+    import("./db.js"),
+    import("./config.js"),
+  ]);
   // stdout is the MCP channel: log only to stderr.
-  const dbPath = resolveDbPath();
-  const store = new Store(dbPath);
+  loadEnv();
+  const store = await Store.create(new PgDb(databaseUrl()));
   const server = createServer(store);
 
   const shutdown = () => {
-    store.close();
-    process.exit(0);
+    void store.close().finally(() => process.exit(0));
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 
   await server.connect(new StdioServerTransport());
-  console.error(`plenum: ready (db: ${dbPath})`);
+  console.error("plenum: ready");
 }

@@ -1,5 +1,6 @@
-import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
+import type { Db, Queryable } from "./db.js";
+import { migrate } from "./migrations.js";
 
 export const ENTRY_KINDS = [
   "progress",
@@ -11,6 +12,7 @@ export const ENTRY_KINDS = [
 ] as const;
 export type EntryKind = (typeof ENTRY_KINDS)[number];
 export type RunStatus = "active" | "completed" | "failed";
+export type EntrySource = "agent" | "hook";
 
 export const LIMITS = {
   nameMax: 64,
@@ -46,8 +48,6 @@ export interface AgentInfo {
   runs: { active: number; completed: number; failed: number };
   last_activity: string;
 }
-
-export type EntrySource = "agent" | "hook";
 
 export interface RunInfo {
   run_id: string;
@@ -113,85 +113,60 @@ function escapeLike(s: string): string {
   return s.replace(/[\\%_]/g, (c) => `\\${c}`);
 }
 
+const iso = (v: unknown): string =>
+  v instanceof Date ? v.toISOString() : String(v);
+const isoOrNull = (v: unknown): string | null =>
+  v === null || v === undefined ? null : iso(v);
+
+type RunRow = {
+  run_id: string;
+  agent_name: string;
+  goal: string;
+  status: RunStatus;
+  started_at: unknown;
+  ended_at: unknown;
+};
+
+const mapRun = (r: RunRow): RunInfo => ({
+  run_id: r.run_id,
+  agent_name: r.agent_name,
+  goal: r.goal,
+  status: r.status,
+  started_at: iso(r.started_at),
+  ended_at: isoOrNull(r.ended_at),
+});
+
+/** Collects positional parameters so dynamic WHERE clauses stay readable. */
+class Params {
+  values: unknown[] = [];
+  add(v: unknown): string {
+    this.values.push(v);
+    return `$${this.values.length}`;
+  }
+}
+
 export class Store {
-  private db: Database.Database;
+  private constructor(private db: Db) {}
 
-  constructor(path: string) {
-    this.db = new Database(path);
-    this.db.pragma("journal_mode = WAL");
-    this.db.pragma("foreign_keys = ON");
-    this.migrate();
+  /** Opens the store, applying any pending migrations. */
+  static async create(db: Db): Promise<Store> {
+    await migrate(db);
+    return new Store(db);
   }
 
-  close(): void {
-    this.db.close();
-  }
-
-  private migrate(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS agents (
-        name TEXT PRIMARY KEY,
-        description TEXT,
-        created_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS runs (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        run_id TEXT NOT NULL UNIQUE,
-        agent_name TEXT NOT NULL REFERENCES agents(name),
-        goal TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('active','completed','failed')),
-        started_at TEXT NOT NULL,
-        ended_at TEXT,
-        summary TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_runs_agent ON runs(agent_name, seq);
-      CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, seq);
-      CREATE TABLE IF NOT EXISTS entries (
-        entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
-        run_id TEXT NOT NULL REFERENCES runs(run_id),
-        kind TEXT NOT NULL,
-        content TEXT NOT NULL,
-        refs TEXT NOT NULL DEFAULT '[]',
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_entries_run ON entries(run_id, entry_id);
-    `);
-
-    // v1: link runs to an external session (hooks) and tag entry source.
-    const version = this.db.pragma("user_version", { simple: true }) as number;
-    if (version < 1) {
-      const upgrade = this.db.transaction(() => {
-        const has = (table: string, col: string) =>
-          (
-            this.db.pragma(`table_info(${table})`) as Array<{ name: string }>
-          ).some((c) => c.name === col);
-        if (!has("runs", "external_id")) {
-          this.db.exec(`ALTER TABLE runs ADD COLUMN external_id TEXT`);
-        }
-        if (!has("entries", "source")) {
-          this.db.exec(
-            `ALTER TABLE entries ADD COLUMN source TEXT NOT NULL DEFAULT 'agent'`,
-          );
-        }
-        this.db.exec(
-          `CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_external
-             ON runs(external_id) WHERE external_id IS NOT NULL`,
-        );
-        this.db.pragma("user_version = 1");
-      });
-      upgrade();
-    }
+  async close(): Promise<void> {
+    await this.db.close();
   }
 
   // ---------- writes ----------
 
-  startRun(input: {
+  async startRun(input: {
     agent_name: string;
     goal: string;
     description?: string;
     /** Links the run to an outside session (e.g. a Claude Code session id). */
     external_id?: string;
-  }): { run_id: string } {
+  }): Promise<{ run_id: string }> {
     const name = input.agent_name;
     if (
       typeof name !== "string" ||
@@ -212,40 +187,34 @@ export class Store {
       input.description !== undefined &&
       input.description.length > LIMITS.descriptionMax
     ) {
-      fail(
-        "invalid_input",
-        `description max ${LIMITS.descriptionMax} chars`,
-      );
+      fail("invalid_input", `description max ${LIMITS.descriptionMax} chars`);
     }
 
-    const now = new Date().toISOString();
     const run_id = randomUUID();
-    const tx = this.db.transaction(() => {
-      this.db
-        .prepare(
-          `INSERT INTO agents (name, description, created_at) VALUES (?, ?, ?)
-           ON CONFLICT(name) DO UPDATE SET
-             description = COALESCE(excluded.description, agents.description)`,
-        )
-        .run(name, input.description ?? null, now);
-      this.db
-        .prepare(
-          `INSERT INTO runs (run_id, agent_name, goal, status, started_at, external_id)
-           VALUES (?, ?, ?, 'active', ?, ?)`,
-        )
-        .run(run_id, name, goal, now, input.external_id ?? null);
+    await this.db.transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO agents (name, description, created_at)
+         VALUES ($1, $2, clock_timestamp())
+         ON CONFLICT (name) DO UPDATE SET
+           description = COALESCE(EXCLUDED.description, agents.description)`,
+        [name, input.description ?? null],
+      );
+      await tx.query(
+        `INSERT INTO runs (run_id, agent_name, goal, status, started_at, external_id)
+         VALUES ($1, $2, $3, 'active', clock_timestamp(), $4)`,
+        [run_id, name, goal, input.external_id ?? null],
+      );
     });
-    tx();
     return { run_id };
   }
 
-  addEntry(input: {
+  async addEntry(input: {
     run_id: string;
     kind: string;
     content: string;
     refs?: string[];
     source?: EntrySource;
-  }): { entry_id: number } {
+  }): Promise<{ entry_id: number }> {
     if (!(ENTRY_KINDS as readonly string[]).includes(input.kind)) {
       fail("invalid_input", `kind must be one of: ${ENTRY_KINDS.join(", ")}`);
     }
@@ -266,31 +235,31 @@ export class Store {
       );
     }
 
-    const tx = this.db.transaction(() => {
-      this.requireActiveRun(input.run_id);
-      const res = this.db
-        .prepare(
-          `INSERT INTO entries (run_id, kind, content, refs, created_at, source)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
+    const entry_id = await this.db.transaction(async (tx) => {
+      // Lock the run row so a concurrent end_run cannot slip in between the
+      // status check and the insert.
+      await this.requireActiveRun(tx, input.run_id, true);
+      const rows = await tx.query<{ entry_id: number }>(
+        `INSERT INTO entries (run_id, kind, content, refs, source, created_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5, clock_timestamp())
+         RETURNING entry_id`,
+        [
           input.run_id,
           input.kind,
           input.content,
           JSON.stringify(refs),
-          new Date().toISOString(),
           input.source ?? "agent",
-        );
-      return Number(res.lastInsertRowid);
+        ],
+      );
+      return Number(rows[0].entry_id);
     });
-    return { entry_id: tx() };
+    return { entry_id };
   }
 
-  endRun(input: {
-    run_id: string;
-    status: string;
+  private validateEnd(input: { status: string; summary: string }): {
+    status: "completed" | "failed";
     summary: string;
-  }): { run_id: string; status: RunStatus } {
+  } {
     if (input.status !== "completed" && input.status !== "failed") {
       fail("invalid_input", "status must be 'completed' or 'failed'");
     }
@@ -301,62 +270,66 @@ export class Store {
         `summary is required, max ${LIMITS.summaryMax} chars`,
       );
     }
-    const status = input.status;
-    const tx = this.db.transaction(() => {
-      this.requireActiveRun(input.run_id);
-      this.db
-        .prepare(
-          `UPDATE runs SET status = ?, summary = ?, ended_at = ? WHERE run_id = ?`,
-        )
-        .run(status, summary, new Date().toISOString(), input.run_id);
+    return { status: input.status, summary };
+  }
+
+  async endRun(input: {
+    run_id: string;
+    status: string;
+    summary: string;
+  }): Promise<{ run_id: string; status: RunStatus }> {
+    const { status, summary } = this.validateEnd(input);
+    await this.db.transaction(async (tx) => {
+      await this.requireActiveRun(tx, input.run_id, true);
+      await tx.query(
+        `UPDATE runs SET status = $1, summary = $2, ended_at = clock_timestamp()
+         WHERE run_id = $3`,
+        [status, summary, input.run_id],
+      );
     });
-    tx();
     return { run_id: input.run_id, status };
+  }
+
+  /** Ends a run only if it is still active. Returns whether it ended it. */
+  async endRunIfActive(input: {
+    run_id: string;
+    status: "completed" | "failed";
+    summary: string;
+  }): Promise<boolean> {
+    const { status, summary } = this.validateEnd(input);
+    const rows = await this.db.query(
+      `UPDATE runs SET status = $1, summary = $2, ended_at = clock_timestamp()
+       WHERE run_id = $3 AND status = 'active' RETURNING run_id`,
+      [status, summary, input.run_id],
+    );
+    return rows.length > 0;
   }
 
   /**
    * Idempotent run lookup/creation keyed by an external session id.
    * Safe to call from concurrent processes (unique index on external_id).
    */
-  ensureRun(input: {
+  async ensureRun(input: {
     external_id: string;
     agent_name: string;
     goal: string;
     description?: string;
-  }): { run_id: string; created: boolean } {
-    const find = () =>
-      this.db
-        .prepare(`SELECT run_id FROM runs WHERE external_id = ?`)
-        .get(input.external_id) as { run_id: string } | undefined;
-    const existing = find();
+  }): Promise<{ run_id: string; created: boolean }> {
+    const find = async () =>
+      (
+        await this.db.query<{ run_id: string }>(
+          `SELECT run_id FROM runs WHERE external_id = $1`,
+          [input.external_id],
+        )
+      )[0];
+    const existing = await find();
     if (existing) return { run_id: existing.run_id, created: false };
     try {
-      return { ...this.startRun(input), created: true };
+      return { ...(await this.startRun(input)), created: true };
     } catch (err) {
       // Lost a race against another process creating the same session run.
-      const raced = find();
+      const raced = await find();
       if (raced) return { run_id: raced.run_id, created: false };
-      throw err;
-    }
-  }
-
-  /** Ends a run only if it is still active. Returns whether it ended it. */
-  endRunIfActive(input: {
-    run_id: string;
-    status: "completed" | "failed";
-    summary: string;
-  }): boolean {
-    const row = this.db
-      .prepare(`SELECT status FROM runs WHERE run_id = ?`)
-      .get(input.run_id) as { status: RunStatus } | undefined;
-    if (!row || row.status !== "active") return false;
-    try {
-      this.endRun(input);
-      return true;
-    } catch (err) {
-      if (err instanceof PlenumError && err.code === "run_already_ended") {
-        return false;
-      }
       throw err;
     }
   }
@@ -365,231 +338,244 @@ export class Store {
    * Latest run linked to a session. Resumed sessions get extra runs with
    * external ids `<base>#1`, `<base>#2`, ...
    */
-  findLatestRunByExternalBase(
+  async findLatestRunByExternalBase(
     base: string,
-  ): { run_id: string; status: RunStatus; external_id: string } | undefined {
-    return this.db
-      .prepare(
-        `SELECT run_id, status, external_id FROM runs
-         WHERE external_id = ? OR external_id LIKE ? ESCAPE '\\'
-         ORDER BY seq DESC LIMIT 1`,
-      )
-      .get(base, `${escapeLike(base)}#%`) as
-      | { run_id: string; status: RunStatus; external_id: string }
-      | undefined;
+  ): Promise<
+    { run_id: string; status: RunStatus; external_id: string } | undefined
+  > {
+    const rows = await this.db.query<{
+      run_id: string;
+      status: RunStatus;
+      external_id: string;
+    }>(
+      `SELECT run_id, status, external_id FROM runs
+       WHERE external_id = $1 OR external_id LIKE $2
+       ORDER BY seq DESC LIMIT 1`,
+      [base, `${escapeLike(base)}#%`],
+    );
+    return rows[0];
+  }
+
+  private async requireActiveRun(
+    q: Queryable,
+    run_id: string,
+    lock: boolean,
+  ): Promise<void> {
+    const rows = await q.query<{ status: RunStatus }>(
+      `SELECT status FROM runs WHERE run_id = $1${lock ? " FOR UPDATE" : ""}`,
+      [run_id],
+    );
+    if (rows.length === 0) fail("run_not_found", `no run with id ${run_id}`);
+    if (rows[0].status !== "active") {
+      fail("run_already_ended", `run ${run_id} is already ${rows[0].status}`);
+    }
+  }
+
+  // ---------- reads ----------
+
+  async listAgents(): Promise<AgentInfo[]> {
+    const rows = await this.db.query<{
+      name: string;
+      description: string | null;
+      created_at: unknown;
+      active: number;
+      completed: number;
+      failed: number;
+      last_activity: unknown;
+    }>(
+      `SELECT a.name, a.description, a.created_at,
+        (COUNT(r.run_id) FILTER (WHERE r.status = 'active'))::int AS active,
+        (COUNT(r.run_id) FILTER (WHERE r.status = 'completed'))::int AS completed,
+        (COUNT(r.run_id) FILTER (WHERE r.status = 'failed'))::int AS failed,
+        GREATEST(
+          a.created_at, MAX(r.started_at), MAX(r.ended_at),
+          (SELECT MAX(e.created_at) FROM entries e
+             JOIN runs r2 ON r2.run_id = e.run_id
+            WHERE r2.agent_name = a.name)
+        ) AS last_activity
+       FROM agents a LEFT JOIN runs r ON r.agent_name = a.name
+       GROUP BY a.name, a.description, a.created_at
+       ORDER BY last_activity DESC`,
+    );
+    return rows.map((r) => ({
+      name: r.name,
+      description: r.description,
+      created_at: iso(r.created_at),
+      runs: {
+        active: Number(r.active),
+        completed: Number(r.completed),
+        failed: Number(r.failed),
+      },
+      last_activity: iso(r.last_activity),
+    }));
+  }
+
+  async listRuns(opts: {
+    agent_name?: string;
+    status?: RunStatus;
+    limit?: number;
+    cursor?: string;
+  }): Promise<Page<RunInfo>> {
+    const limit = clampLimit(opts.limit);
+    const cursor = parseCursor(opts.cursor);
+    const p = new Params();
+    const where: string[] = [];
+    if (opts.agent_name !== undefined) {
+      where.push(`agent_name = ${p.add(opts.agent_name)}`);
+    }
+    if (opts.status !== undefined) where.push(`status = ${p.add(opts.status)}`);
+    if (cursor !== undefined) where.push(`seq < ${p.add(cursor)}`);
+    const rows = await this.db.query<RunRow & { seq: number }>(
+      `SELECT seq, run_id, agent_name, goal, status, started_at, ended_at
+       FROM runs ${where.length ? "WHERE " + where.join(" AND ") : ""}
+       ORDER BY seq DESC LIMIT ${p.add(limit + 1)}`,
+      p.values,
+    );
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit);
+    return {
+      items: page.map(mapRun),
+      next_cursor: hasMore ? String(Number(page[page.length - 1].seq)) : null,
+    };
+  }
+
+  async getRun(run_id: string): Promise<RunDetail> {
+    const rows = await this.db.query<
+      RunRow & { summary: string | null; entry_count: number }
+    >(
+      `SELECT r.run_id, r.agent_name, r.goal, r.status, r.started_at,
+              r.ended_at, r.summary,
+              (SELECT COUNT(*) FROM entries e WHERE e.run_id = r.run_id)::int AS entry_count
+       FROM runs r WHERE r.run_id = $1`,
+      [run_id],
+    );
+    if (rows.length === 0) fail("run_not_found", `no run with id ${run_id}`);
+    return {
+      ...mapRun(rows[0]),
+      summary: rows[0].summary,
+      entry_count: Number(rows[0].entry_count),
+    };
+  }
+
+  async getEntries(opts: {
+    run_id: string;
+    kind?: EntryKind;
+    since?: string;
+    limit?: number;
+    cursor?: string;
+  }): Promise<Page<EntryInfo>> {
+    const limit = clampLimit(opts.limit);
+    const cursor = parseCursor(opts.cursor);
+    await this.getRun(opts.run_id); // existence check
+    const p = new Params();
+    const where = [`run_id = ${p.add(opts.run_id)}`];
+    if (opts.kind !== undefined) where.push(`kind = ${p.add(opts.kind)}`);
+    if (opts.since !== undefined) {
+      if (Number.isNaN(Date.parse(opts.since))) {
+        fail("invalid_input", "since must be an ISO timestamp");
+      }
+      where.push(
+        `created_at > ${p.add(new Date(opts.since).toISOString())}::timestamptz`,
+      );
+    }
+    if (cursor !== undefined) where.push(`entry_id > ${p.add(cursor)}`);
+    const rows = await this.db.query<{
+      entry_id: number;
+      run_id: string;
+      kind: EntryKind;
+      content: string;
+      refs: string[];
+      source: EntrySource;
+      created_at: unknown;
+    }>(
+      `SELECT entry_id, run_id, kind, content, refs, source, created_at
+       FROM entries WHERE ${where.join(" AND ")}
+       ORDER BY entry_id ASC LIMIT ${p.add(limit + 1)}`,
+      p.values,
+    );
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit);
+    return {
+      items: page.map((r) => ({
+        entry_id: Number(r.entry_id),
+        run_id: r.run_id,
+        kind: r.kind,
+        content: r.content,
+        refs: r.refs,
+        source: r.source,
+        created_at: iso(r.created_at),
+      })),
+      next_cursor: hasMore
+        ? String(Number(page[page.length - 1].entry_id))
+        : null,
+    };
   }
 
   /** All entries of a run (internal use, e.g. building summaries). */
-  allEntries(run_id: string): EntryInfo[] {
+  async allEntries(run_id: string): Promise<EntryInfo[]> {
     const out: EntryInfo[] = [];
     let cursor: string | undefined;
     do {
-      const page = this.getEntries({ run_id, limit: LIMITS.maxPage, cursor });
+      const page = await this.getEntries({
+        run_id,
+        limit: LIMITS.maxPage,
+        cursor,
+      });
       out.push(...page.items);
       cursor = page.next_cursor ?? undefined;
     } while (cursor && out.length < 5000);
     return out;
   }
 
-  private requireActiveRun(run_id: string): void {
-    const row = this.db
-      .prepare(`SELECT status FROM runs WHERE run_id = ?`)
-      .get(run_id) as { status: RunStatus } | undefined;
-    if (!row) fail("run_not_found", `no run with id ${run_id}`);
-    if (row.status !== "active") {
-      fail("run_already_ended", `run ${run_id} is already ${row.status}`);
-    }
-  }
-
-  // ---------- reads ----------
-
-  listAgents(): AgentInfo[] {
-    const rows = this.db
-      .prepare(
-        `SELECT a.name, a.description, a.created_at,
-          COALESCE(SUM(r.status = 'active'), 0) AS active,
-          COALESCE(SUM(r.status = 'completed'), 0) AS completed,
-          COALESCE(SUM(r.status = 'failed'), 0) AS failed,
-          MAX(
-            a.created_at,
-            COALESCE(MAX(r.started_at), a.created_at),
-            COALESCE(MAX(r.ended_at), a.created_at),
-            COALESCE((SELECT MAX(e.created_at) FROM entries e
-                      JOIN runs r2 ON r2.run_id = e.run_id
-                      WHERE r2.agent_name = a.name), a.created_at)
-          ) AS last_activity
-         FROM agents a LEFT JOIN runs r ON r.agent_name = a.name
-         GROUP BY a.name
-         ORDER BY last_activity DESC`,
-      )
-      .all() as Array<{
-      name: string;
-      description: string | null;
-      created_at: string;
-      active: number;
-      completed: number;
-      failed: number;
-      last_activity: string;
-    }>;
-    return rows.map((r) => ({
-      name: r.name,
-      description: r.description,
-      created_at: r.created_at,
-      runs: { active: r.active, completed: r.completed, failed: r.failed },
-      last_activity: r.last_activity,
-    }));
-  }
-
-  listRuns(opts: {
-    agent_name?: string;
-    status?: RunStatus;
-    limit?: number;
-    cursor?: string;
-  }): Page<RunInfo> {
-    const limit = clampLimit(opts.limit);
-    const cursor = parseCursor(opts.cursor);
-    const where: string[] = [];
-    const params: unknown[] = [];
-    if (opts.agent_name !== undefined) {
-      where.push("agent_name = ?");
-      params.push(opts.agent_name);
-    }
-    if (opts.status !== undefined) {
-      where.push("status = ?");
-      params.push(opts.status);
-    }
-    if (cursor !== undefined) {
-      where.push("seq < ?");
-      params.push(cursor);
-    }
-    const rows = this.db
-      .prepare(
-        `SELECT seq, run_id, agent_name, goal, status, started_at, ended_at
-         FROM runs ${where.length ? "WHERE " + where.join(" AND ") : ""}
-         ORDER BY seq DESC LIMIT ?`,
-      )
-      .all(...params, limit + 1) as Array<RunInfo & { seq: number }>;
-    const hasMore = rows.length > limit;
-    const page = rows.slice(0, limit);
-    return {
-      items: page.map(({ seq: _seq, ...r }) => r),
-      next_cursor: hasMore ? String(page[page.length - 1].seq) : null,
-    };
-  }
-
-  getRun(run_id: string): RunDetail {
-    const row = this.db
-      .prepare(
-        `SELECT r.run_id, r.agent_name, r.goal, r.status, r.started_at,
-                r.ended_at, r.summary,
-                (SELECT COUNT(*) FROM entries e WHERE e.run_id = r.run_id) AS entry_count
-         FROM runs r WHERE r.run_id = ?`,
-      )
-      .get(run_id) as RunDetail | undefined;
-    if (!row) fail("run_not_found", `no run with id ${run_id}`);
-    return row;
-  }
-
-  getEntries(opts: {
-    run_id: string;
-    kind?: EntryKind;
-    since?: string;
-    limit?: number;
-    cursor?: string;
-  }): Page<EntryInfo> {
-    const limit = clampLimit(opts.limit);
-    const cursor = parseCursor(opts.cursor);
-    this.getRun(opts.run_id); // existence check
-    const where = ["run_id = ?"];
-    const params: unknown[] = [opts.run_id];
-    if (opts.kind !== undefined) {
-      where.push("kind = ?");
-      params.push(opts.kind);
-    }
-    if (opts.since !== undefined) {
-      if (Number.isNaN(Date.parse(opts.since))) {
-        fail("invalid_input", "since must be an ISO timestamp");
-      }
-      where.push("created_at > ?");
-      params.push(new Date(opts.since).toISOString());
-    }
-    if (cursor !== undefined) {
-      where.push("entry_id > ?");
-      params.push(cursor);
-    }
-    const rows = this.db
-      .prepare(
-        `SELECT entry_id, run_id, kind, content, refs, source, created_at
-         FROM entries WHERE ${where.join(" AND ")}
-         ORDER BY entry_id ASC LIMIT ?`,
-      )
-      .all(...params, limit + 1) as Array<
-      Omit<EntryInfo, "refs"> & { refs: string }
-    >;
-    const hasMore = rows.length > limit;
-    const page = rows.slice(0, limit);
-    return {
-      items: page.map((r) => ({ ...r, refs: JSON.parse(r.refs) as string[] })),
-      next_cursor: hasMore ? String(page[page.length - 1].entry_id) : null,
-    };
-  }
-
-  search(opts: {
+  async search(opts: {
     query: string;
     agent_name?: string;
     kind?: EntryKind;
     limit?: number;
-  }): SearchHit[] {
+  }): Promise<SearchHit[]> {
     const q = opts.query?.trim();
     if (!q) fail("invalid_input", "query is required");
     const limit = clampLimit(opts.limit);
     const like = `%${escapeLike(q)}%`;
 
-    const entryWhere = ["e.content LIKE ? ESCAPE '\\'"];
-    const entryParams: unknown[] = [like];
+    const ep = new Params();
+    const entryWhere = [`e.content ILIKE ${ep.add(like)}`];
     if (opts.agent_name !== undefined) {
-      entryWhere.push("r.agent_name = ?");
-      entryParams.push(opts.agent_name);
+      entryWhere.push(`r.agent_name = ${ep.add(opts.agent_name)}`);
     }
-    if (opts.kind !== undefined) {
-      entryWhere.push("e.kind = ?");
-      entryParams.push(opts.kind);
-    }
-    const entries = this.db
-      .prepare(
-        `SELECT e.entry_id, e.run_id, r.agent_name, e.kind, e.content, e.created_at
-         FROM entries e JOIN runs r ON r.run_id = e.run_id
-         WHERE ${entryWhere.join(" AND ")}
-         ORDER BY e.entry_id DESC LIMIT ?`,
-      )
-      .all(...entryParams, limit) as Array<{
+    if (opts.kind !== undefined) entryWhere.push(`e.kind = ${ep.add(opts.kind)}`);
+    const entries = await this.db.query<{
       entry_id: number;
       run_id: string;
       agent_name: string;
       kind: EntryKind;
       content: string;
-      created_at: string;
-    }>;
+      created_at: unknown;
+    }>(
+      `SELECT e.entry_id, e.run_id, r.agent_name, e.kind, e.content, e.created_at
+       FROM entries e JOIN runs r ON r.run_id = e.run_id
+       WHERE ${entryWhere.join(" AND ")}
+       ORDER BY e.entry_id DESC LIMIT ${ep.add(limit)}`,
+      ep.values,
+    );
 
     let summaries: Array<{
       run_id: string;
       agent_name: string;
       summary: string;
-      ended_at: string;
+      ended_at: unknown;
     }> = [];
     if (opts.kind === undefined) {
-      const runWhere = ["summary LIKE ? ESCAPE '\\'"];
-      const runParams: unknown[] = [like];
+      const rp = new Params();
+      const runWhere = [`summary ILIKE ${rp.add(like)}`];
       if (opts.agent_name !== undefined) {
-        runWhere.push("agent_name = ?");
-        runParams.push(opts.agent_name);
+        runWhere.push(`agent_name = ${rp.add(opts.agent_name)}`);
       }
-      summaries = this.db
-        .prepare(
-          `SELECT run_id, agent_name, summary, ended_at FROM runs
-           WHERE ${runWhere.join(" AND ")} ORDER BY seq DESC LIMIT ?`,
-        )
-        .all(...runParams, limit) as typeof summaries;
+      summaries = await this.db.query(
+        `SELECT run_id, agent_name, summary, ended_at FROM runs
+         WHERE ${runWhere.join(" AND ")} ORDER BY seq DESC LIMIT ${rp.add(limit)}`,
+        rp.values,
+      );
     }
 
     const hits: SearchHit[] = [
@@ -598,16 +584,16 @@ export class Store {
         run_id: s.run_id,
         agent_name: s.agent_name,
         text: s.summary,
-        created_at: s.ended_at,
+        created_at: iso(s.ended_at),
       })),
       ...entries.map((e) => ({
         type: "entry" as const,
         run_id: e.run_id,
         agent_name: e.agent_name,
-        entry_id: e.entry_id,
+        entry_id: Number(e.entry_id),
         kind: e.kind,
         text: e.content,
-        created_at: e.created_at,
+        created_at: iso(e.created_at),
       })),
     ];
     hits.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));

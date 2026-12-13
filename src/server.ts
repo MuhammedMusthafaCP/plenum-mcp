@@ -11,9 +11,9 @@ function ok(data: unknown): ToolResult {
   return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
 }
 
-function run(fn: () => unknown): ToolResult {
+async function run(fn: () => Promise<unknown>): Promise<ToolResult> {
   try {
-    return ok(fn());
+    return ok(await fn());
   } catch (err) {
     if (err instanceof PlenumError) {
       return {

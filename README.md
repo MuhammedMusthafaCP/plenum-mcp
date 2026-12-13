@@ -6,16 +6,24 @@ An MCP server that stores what agents do, so any agent that connects can read wh
 
 ```sh
 npm install
+cp .env.example .env      # then put your Postgres connection string in DATABASE_URL
 npm run build
 node dist/index.js        # stdio transport
 ```
 
-Data is stored in SQLite at `~/.plenum/plenum.db`. Override with `PLENUM_DB=/path/to/file.db`.
+Data is stored in Postgres (built for [Neon](https://neon.tech); use the *pooled* connection string). Tables are created automatically on first start. `DATABASE_URL` is read from the environment, or from a `.env` file in this folder, so hooks work from any project directory.
+
+Check the connection and the shared-write behaviour against your real database (cleans up after itself):
+
+```sh
+npm run smoke:neon
+```
 
 Connect from an MCP client (example for Claude Code):
 
 ```sh
 claude mcp add plenum -- node /absolute/path/to/plenum-mcp/dist/index.js
+# DATABASE_URL is picked up from this folder's .env
 ```
 
 ## Tools
@@ -54,7 +62,7 @@ Without `PLENUM_AGENT_NAME`, the agent is named after the working directory.
 | PostToolUse / PostToolUseFailure (Bash) | Records tests, builds, installs and git history changes, and failures of those. Other commands are skipped |
 | SessionEnd | Ends the run with a generated summary, unless the agent already ended it |
 
-Hook entries are tagged `source: "hook"`. The hook never blocks the agent: errors go to stderr and it exits 0. It writes straight to the SQLite file, so no server process is needed for local use. Use the same `PLENUM_DB` for hooks and the MCP server.
+Hook entries are tagged `source: "hook"`. The hook never blocks the agent: errors go to stderr and it exits 0. It writes straight to the database, so no server process is needed. Hooks and the MCP server use the same `DATABASE_URL`.
 
 ## Develop
 

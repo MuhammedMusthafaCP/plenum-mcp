@@ -59,11 +59,11 @@ function sessionBase(sessionId: string): string {
   return `claude-code:${sessionId}`;
 }
 
-export function handleHook(
+export async function handleHook(
   store: Store,
   payload: unknown,
   env: Env = process.env,
-): HookResult {
+): Promise<HookResult> {
   if (!isObj(payload)) return {};
   const sessionId = str(payload.session_id);
   const event = str(payload.hook_event_name);
@@ -74,13 +74,13 @@ export function handleHook(
 
   switch (event) {
     case "SessionStart":
-      return onSessionStart(store, base, agent, cwd);
+      return await onSessionStart(store, base, agent, cwd);
     case "PostToolUse":
     case "PostToolUseFailure":
-      onTool(store, base, agent, cwd, event, payload);
+      await onTool(store, base, agent, cwd, event, payload);
       return {};
     case "SessionEnd":
-      onSessionEnd(store, base, str(payload.reason));
+      await onSessionEnd(store, base, str(payload.reason));
       return {};
     default:
       return {};
@@ -89,13 +89,13 @@ export function handleHook(
 
 // ---------- run resolution ----------
 
-function newRunForSession(
+async function newRunForSession(
   store: Store,
   base: string,
   agent: string,
   cwd: string | undefined,
   previousExternalId?: string,
-): string {
+): Promise<string> {
   let external_id = base;
   if (previousExternalId) {
     const k =
@@ -104,57 +104,56 @@ function newRunForSession(
         : Number(previousExternalId.slice(base.length + 1));
     external_id = `${base}#${(Number.isInteger(k) ? k : 0) + 1}`;
   }
-  return store.ensureRun({
+  return (await store.ensureRun({
     external_id,
     agent_name: agent,
     goal: truncate(`Claude Code session in ${cwd ?? "unknown directory"}`, LIMITS.goalMax),
-  }).run_id;
+  })).run_id;
 }
 
 /** The session's active run, creating one if hooks were installed mid-session. */
-function activeRunId(
+async function activeRunId(
   store: Store,
   base: string,
   agent: string,
   cwd: string | undefined,
-): string | undefined {
-  const latest = store.findLatestRunByExternalBase(base);
+): Promise<string | undefined> {
+  const latest = await store.findLatestRunByExternalBase(base);
   if (!latest) return newRunForSession(store, base, agent, cwd);
   return latest.status === "active" ? latest.run_id : undefined;
 }
 
 // ---------- SessionStart ----------
 
-function onSessionStart(
+async function onSessionStart(
   store: Store,
   base: string,
   agent: string,
   cwd: string | undefined,
-): HookResult {
-  const latest = store.findLatestRunByExternalBase(base);
+): Promise<HookResult> {
+  const latest = await store.findLatestRunByExternalBase(base);
   const run_id =
     latest && latest.status === "active"
       ? latest.run_id
-      : newRunForSession(store, base, agent, cwd, latest?.external_id);
+      : await newRunForSession(store, base, agent, cwd, latest?.external_id);
 
   return {
     stdout: JSON.stringify({
       hookSpecificOutput: {
         hookEventName: "SessionStart",
-        additionalContext: buildBriefing(store, agent, run_id),
+        additionalContext: await buildBriefing(store, agent, run_id),
       },
     }),
   };
 }
 
-export function buildBriefing(
+export async function buildBriefing(
   store: Store,
   agent: string,
   ownRunId: string,
-): string {
-  const others = store
-    .listRuns({ limit: 30 })
-    .items.filter((r) => r.run_id !== ownRunId)
+): Promise<string> {
+  const others = (await store.listRuns({ limit: 30 })).items
+    .filter((r) => r.run_id !== ownRunId)
     .slice(0, BRIEFING_RUNS);
 
   const lines: string[] = [
@@ -171,7 +170,7 @@ export function buildBriefing(
   } else {
     lines.push("Recent work by other agents (newest first):");
     for (const r of others) {
-      const detail = store.getRun(r.run_id);
+      const detail = await store.getRun(r.run_id);
       const state =
         r.status === "active" ? "active (may be abandoned)" : r.status;
       const summary = detail.summary
@@ -187,15 +186,15 @@ export function buildBriefing(
 
 // ---------- tool events ----------
 
-function record(
+async function record(
   store: Store,
   run_id: string,
   kind: EntryKind,
   content: string,
   refs?: string[],
-): void {
+): Promise<void> {
   try {
-    store.addEntry({ run_id, kind, content, refs, source: "hook" });
+    await store.addEntry({ run_id, kind, content, refs, source: "hook" });
   } catch (err) {
     // The agent may have ended the run itself; late events are dropped.
     if ((err as { code?: string }).code === "run_already_ended") return;
@@ -203,14 +202,14 @@ function record(
   }
 }
 
-function onTool(
+async function onTool(
   store: Store,
   base: string,
   agent: string,
   cwd: string | undefined,
   event: string,
   payload: Json,
-): void {
+): Promise<void> {
   const tool = str(payload.tool_name);
   const input = isObj(payload.tool_input) ? payload.tool_input : {};
   if (!tool) return;
@@ -272,22 +271,22 @@ function onTool(
   }
 
   if (!entry) return;
-  const run_id = activeRunId(store, base, agent, cwd);
+  const run_id = await activeRunId(store, base, agent, cwd);
   if (!run_id) return;
-  record(store, run_id, entry.kind, entry.content, entry.refs);
+  await record(store, run_id, entry.kind, entry.content, entry.refs);
 }
 
 // ---------- SessionEnd ----------
 
-function onSessionEnd(
+async function onSessionEnd(
   store: Store,
   base: string,
   reason: string | undefined,
-): void {
-  const latest = store.findLatestRunByExternalBase(base);
+): Promise<void> {
+  const latest = await store.findLatestRunByExternalBase(base);
   if (!latest || latest.status !== "active") return;
 
-  const entries = store.allEntries(latest.run_id);
+  const entries = await store.allEntries(latest.run_id);
   const hookEntries = entries.filter((e) => e.source === "hook");
   const files = [
     ...new Set(
@@ -308,7 +307,7 @@ function onSessionEnd(
   if (failures) parts.push(`${failures} command failure(s) recorded.`);
   if (notes) parts.push(`${notes} agent-written entr${notes === 1 ? "y" : "ies"}.`);
 
-  store.endRunIfActive({
+  await store.endRunIfActive({
     run_id: latest.run_id,
     status: "completed",
     summary: truncate(parts.join(" "), LIMITS.summaryMax),
