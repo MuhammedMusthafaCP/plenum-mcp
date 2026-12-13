@@ -29,7 +29,8 @@ export const LIMITS = {
 export type ErrorCode =
   | "invalid_input"
   | "run_not_found"
-  | "run_already_ended";
+  | "run_already_ended"
+  | "forbidden";
 
 export class PlenumError extends Error {
   constructor(
@@ -89,6 +90,15 @@ export interface SearchHit {
 }
 
 const NAME_RE = /^[a-z0-9_-]+$/;
+
+export function isValidAgentName(name: unknown): name is string {
+  return (
+    typeof name === "string" &&
+    name.length >= 1 &&
+    name.length <= LIMITS.nameMax &&
+    NAME_RE.test(name)
+  );
+}
 
 function fail(code: ErrorCode, message: string): never {
   throw new PlenumError(code, message);
@@ -168,12 +178,7 @@ export class Store {
     external_id?: string;
   }): Promise<{ run_id: string }> {
     const name = input.agent_name;
-    if (
-      typeof name !== "string" ||
-      name.length < 1 ||
-      name.length > LIMITS.nameMax ||
-      !NAME_RE.test(name)
-    ) {
+    if (!isValidAgentName(name)) {
       fail(
         "invalid_input",
         `agent_name must be 1-${LIMITS.nameMax} chars of lowercase letters, digits, '-' or '_'`,

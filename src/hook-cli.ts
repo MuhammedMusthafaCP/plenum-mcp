@@ -1,7 +1,5 @@
 import { databaseUrl, loadEnv } from "./config.js";
-import { PgDb } from "./db.js";
 import { handleHook } from "./hook.js";
-import { Store } from "./store.js";
 
 async function readStdin(): Promise<string> {
   const chunks: Buffer[] = [];
@@ -9,23 +7,55 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/** Remote mode: post the event to a hosted Plenum server (fast, no DB needed). */
+async function sendRemote(raw: string, baseUrl: string): Promise<void> {
+  const key = process.env.PLENUM_API_KEY;
+  if (!key) throw new Error("PLENUM_URL is set but PLENUM_API_KEY is not");
+  const res = await fetch(new URL("/ingest/claude-code", baseUrl), {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${key}`,
+      "content-type": "application/json",
+    },
+    body: raw,
+    // Claude Code's SessionEnd hooks get only a few seconds in total.
+    signal: AbortSignal.timeout(4500),
+  });
+  if (!res.ok) throw new Error(`server responded ${res.status}`);
+  const { stdout } = (await res.json()) as { stdout: string | null };
+  if (stdout) process.stdout.write(stdout + "\n");
+}
+
 /**
  * Entry point for `plenum-mcp hook`. A hook must never break the agent:
  * every failure is logged to stderr and the process still exits 0.
+ *
+ * With PLENUM_URL set it posts to a hosted server; otherwise it writes
+ * straight to the database in DATABASE_URL.
  */
 export async function runHook(): Promise<void> {
-  let store: Store | undefined;
+  let close: (() => Promise<void>) | undefined;
   try {
     const raw = await readStdin();
     if (!raw.trim()) return;
     loadEnv();
-    store = await Store.create(new PgDb(databaseUrl()));
+    const remote = process.env.PLENUM_URL;
+    if (remote) {
+      await sendRemote(raw, remote);
+      return;
+    }
+    const [{ PgDb }, { Store }] = await Promise.all([
+      import("./db.js"),
+      import("./store.js"),
+    ]);
+    const store = await Store.create(new PgDb(databaseUrl()));
+    close = () => store.close();
     const result = await handleHook(store, JSON.parse(raw));
     if (result.stdout) process.stdout.write(result.stdout + "\n");
   } catch (err) {
     console.error(`plenum hook: ${err instanceof Error ? err.message : err}`);
   } finally {
-    await store?.close();
+    await close?.();
   }
 }
 

@@ -41,15 +41,19 @@ class PgliteDb implements Db {
 
 let shared: Promise<{ db: PgliteDb; store: Store }> | undefined;
 
-/** A store on a freshly emptied database (one PGlite instance per test file). */
-export async function freshStore(): Promise<Store> {
+/** Store + db on a freshly emptied database (one PGlite instance per test file). */
+export async function freshApp(): Promise<{ db: Db; store: Store }> {
   shared ??= (async () => {
     const db = new PgliteDb(new PGlite());
     return { db, store: await Store.create(db) };
   })();
   const { db, store } = await shared;
   await db.query(
-    "TRUNCATE entries, runs, agents RESTART IDENTITY CASCADE",
+    "TRUNCATE entries, runs, agents, api_keys RESTART IDENTITY CASCADE",
   );
-  return store;
+  return { db, store };
+}
+
+export async function freshStore(): Promise<Store> {
+  return (await freshApp()).store;
 }

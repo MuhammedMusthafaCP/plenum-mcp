@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { Identity } from "./keys.js";
 import { ENTRY_KINDS, LIMITS, PlenumError, type Store } from "./store.js";
 
 type ToolResult = {
@@ -37,7 +38,23 @@ const cursorSchema = z
   .optional()
   .describe("Opaque cursor from a previous response's next_cursor");
 
-export function createServer(store: Store): McpServer {
+/**
+ * `identity` is set when the caller authenticated with an API key (HTTP).
+ * Such callers read everything but can only write as their own agent.
+ * Without it (local stdio) agents name themselves and no ownership is checked.
+ */
+export function createServer(store: Store, identity?: Identity): McpServer {
+  const assertOwns = async (run_id: string): Promise<void> => {
+    if (!identity) return;
+    const run = await store.getRun(run_id);
+    if (run.agent_name !== identity.agent) {
+      throw new PlenumError(
+        "forbidden",
+        `run ${run_id} belongs to ${run.agent_name}; your key is for ${identity.agent}`,
+      );
+    }
+  };
+
   const server = new McpServer(
     { name: "plenum", version: "0.1.0" },
     {
@@ -54,10 +71,13 @@ export function createServer(store: Store): McpServer {
     "start_run",
     {
       description:
-        "Start a working session under an agent name you choose (lowercase letters, digits, - and _). " +
-        "Reuse the same name every time so your history accumulates. Returns a run_id for later calls.",
+        "Start a working session. Reuse the same agent name every time so your history accumulates. " +
+        "Returns a run_id for later calls. If your connection is tied to an agent by its API key, agent_name is optional.",
       inputSchema: {
-        agent_name: z.string().describe("Your self-chosen name, e.g. backend-agent"),
+        agent_name: z
+          .string()
+          .optional()
+          .describe("Your self-chosen name, e.g. backend-agent (lowercase letters, digits, - and _)"),
         goal: z.string().describe("Short statement of what this run is trying to do"),
         description: z
           .string()
@@ -65,7 +85,20 @@ export function createServer(store: Store): McpServer {
           .describe("What this agent is for; updates the agent's description"),
       },
     },
-    (args) => run(() => store.startRun(args)),
+    (args) =>
+      run(async () => {
+        if (identity && args.agent_name && args.agent_name !== identity.agent) {
+          throw new PlenumError(
+            "forbidden",
+            `your key is for agent ${identity.agent}, not ${args.agent_name}`,
+          );
+        }
+        const agent_name = identity?.agent ?? args.agent_name;
+        if (!agent_name) {
+          throw new PlenumError("invalid_input", "agent_name is required");
+        }
+        return store.startRun({ ...args, agent_name });
+      }),
   );
 
   server.registerTool(
@@ -83,7 +116,11 @@ export function createServer(store: Store): McpServer {
           .describe("Optional references such as file paths or entry ids"),
       },
     },
-    (args) => run(() => store.addEntry(args)),
+    (args) =>
+      run(async () => {
+        await assertOwns(args.run_id);
+        return store.addEntry(args);
+      }),
   );
 
   server.registerTool(
@@ -97,7 +134,11 @@ export function createServer(store: Store): McpServer {
         summary: z.string().describe(`Max ${LIMITS.summaryMax} chars`),
       },
     },
-    (args) => run(() => store.endRun(args)),
+    (args) =>
+      run(async () => {
+        await assertOwns(args.run_id);
+        return store.endRun(args);
+      }),
   );
 
   // ---------- reads ----------

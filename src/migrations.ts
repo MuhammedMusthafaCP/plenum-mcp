@@ -36,6 +36,21 @@ export const MIGRATIONS: { version: number; sql: string }[] = [
       CREATE INDEX idx_entries_run ON entries(run_id, entry_id);
     `,
   },
+  {
+    version: 2,
+    sql: `
+      CREATE TABLE api_keys (
+        id bigserial PRIMARY KEY,
+        key_hash text NOT NULL UNIQUE,
+        key_prefix text NOT NULL,
+        agent_name text NOT NULL,
+        label text,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        last_used_at timestamptz,
+        revoked_at timestamptz
+      );
+    `,
+  },
 ];
 
 const LOCK_KEY = 727274; // arbitrary constant shared by all Plenum processes
